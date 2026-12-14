@@ -1,93 +1,74 @@
 const express = require('express');
-const router = express.Router();
-const auth = require('../middleware/auth');
-const Notification = require('../models/Notification');
+const mongoose = require('mongoose');
+const { auth } = require('../middleware/auth');
 
-// @route   GET api/notifications
-// @desc    Get all notifications for the logged-in student
-// @access  Private
+const router = express.Router();
+
+const notificationSchema = new mongoose.Schema({
+  title: { type: String, required: true },
+  message: { type: String, required: true },
+  category: { type: String, default: 'General' },
+  type: { type: String, default: 'info' },
+  priority: { type: String, default: 'medium' },
+  recipientType: { type: String, default: 'all' },
+  recipients: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Student' }],
+  student: { type: mongoose.Schema.Types.ObjectId, ref: 'Student' },
+  readBy: [{ type: mongoose.Schema.Types.ObjectId }],
+  status: { type: String, default: 'sent' },
+  sentAt: { type: Date, default: Date.now },
+}, { timestamps: true });
+
+function getNotificationModel() {
+  const db = mongoose.connection;
+  try {
+    return db.model('Notification');
+  } catch (_) {
+    return db.model('Notification', notificationSchema);
+  }
+}
+
+// Get notifications for student from university_system DB
 router.get('/', auth, async (req, res) => {
   try {
-    const studentId = req.student.id;
-    const { category, read_status } = req.query;
-
-    // Base query: notifications for this student OR general notifications
-    const query = {
+    const Notification = getNotificationModel();
+    const notifications = await Notification.find({
       $or: [
-        { student: studentId },
-        { student: null }
-      ]
-    };
+        { recipientType: 'all' },
+        { recipientType: 'students' },
+        { recipients: req.student._id },
+        { student: req.student._id },
+      ],
+      status: 'sent',
+    })
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .lean();
 
-    if (category) {
-      query.category = category;
-    }
-
-    if (read_status === 'read') {
-      query.read_by = studentId;
-    } else if (read_status === 'unread') {
-      query.read_by = { $ne: studentId };
-    }
-
-    const notifications = await Notification.find(query).sort({ created_at: -1 });
-
-    // Add a virtual 'is_read' field for the frontend
-    const processedNotifications = notifications.map(n => ({
-      ...n.toObject(),
-      is_read: n.read_by.includes(studentId),
-    }));
-
-    res.json(processedNotifications);
-
-  } catch (err) {
-    console.error(err.message);
-    res.status(500).send('Server Error');
+    res.json(notifications);
+  } catch (error) {
+    console.error('Notifications error:', error.message);
+    res.status(500).json({ error: 'Failed to load notifications' });
   }
 });
 
-// @route   PUT api/notifications/:id/read
-// @desc    Mark a notification as read
-// @access  Private
-router.put('/:id/read', auth, async (req, res) => {
+// Create admin notification directly in university_system DB when a student registers
+const notifyAdminOfRegistration = async (studentData) => {
   try {
-    const studentId = req.student.id;
-    const notification = await Notification.findById(req.params.id);
-
-    if (!notification) {
-      return res.status(404).json({ msg: 'Notification not found' });
-    }
-
-    // Add student to the read_by array if not already present
-    if (!notification.read_by.includes(studentId)) {
-      notification.read_by.push(studentId);
-      await notification.save();
-    }
-
-    res.json({ msg: 'Notification marked as read.' });
-
-  } catch (err) {
-    console.error(err.message);
-    res.status(500).send('Server Error');
+    const Notification = getNotificationModel();
+    await Notification.create({
+      title: 'New Student Registration',
+      message: `New student ${studentData.name} (${studentData.email}) has registered and is pending approval.`,
+      category: 'Academic',
+      type: 'announcement',
+      priority: 'medium',
+      recipientType: 'admins',
+      status: 'sent',
+    });
+  } catch (error) {
+    console.error('Failed to notify admin:', error.message);
   }
-});
+};
 
-// @route   PUT api/notifications/:id/unread
-// @desc    Mark a notification as unread
-// @access  Private
-router.put('/:id/unread', auth, async (req, res) => {
-  try {
-    const studentId = req.student.id;
-    await Notification.updateOne(
-      { _id: req.params.id },
-      { $pull: { read_by: studentId } }
-    );
-
-    res.json({ msg: 'Notification marked as unread.' });
-
-  } catch (err) {
-    console.error(err.message);
-    res.status(500).send('Server Error');
-  }
-});
+router.notifyAdminOfRegistration = notifyAdminOfRegistration;
 
 module.exports = router;

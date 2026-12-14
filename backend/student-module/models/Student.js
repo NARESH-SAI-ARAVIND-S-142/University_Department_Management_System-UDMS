@@ -1,92 +1,66 @@
 const mongoose = require('mongoose');
 
-const StudentSchema = new mongoose.Schema({
-  registration_id: {
-    type: String,
-    required: true,
-    unique: true,
-  },
-  email: {
-    type: String,
-    required: true,
-    unique: true,
-  },
-  password: {
-    type: String,
-    required: true,
-  },
-  full_name: {
-    type: String,
-    required: true,
-  },
-  phone_number: {
-    type: String,
-  },
-  date_of_birth: {
-    type: Date,
-    required: true,
-  },
-  gender: {
-    type: String,
-    enum: ['Male', 'Female', 'Other'],
-    required: true,
-  },
+const studentSchema = new mongoose.Schema({
+  name: { type: String, required: true },
+  email: { type: String, required: true, unique: true },
+  studentId: { type: String, required: true, unique: true },
+  department: { type: String, required: true },
+  year: { type: Number, required: true },
+  semester: { type: String, required: true },
+  dateOfBirth: { type: Date },
+  phone: { type: String },
   address: {
-    type: String,
+    street: { type: String },
+    city: { type: String },
+    state: { type: String },
+    zipCode: { type: String },
+    country: { type: String, default: 'USA' }
   },
-  city: {
-    type: String,
+  emergencyContact: {
+    name: { type: String },
+    relationship: { type: String },
+    phone: { type: String }
   },
-  state: {
-    type: String,
+  academicInfo: {
+    gpa: { type: Number, min: 0, max: 4, default: 0 },
+    totalCredits: { type: Number, default: 0 },
+    major: { type: String },
+    minor: { type: String }
   },
-  pincode: {
-    type: String,
-  },
-  department: {
-    type: mongoose.Schema.Types.ObjectId,
-    ref: 'Department',
-  },
-  course: [{
-    type: mongoose.Schema.Types.ObjectId,
-    ref: 'Course',
+  enrolledCourses: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Course' }],
+  completedCourses: [{
+    course: { type: mongoose.Schema.Types.ObjectId, ref: 'Course' },
+    grade: { type: String },
+    gradePoints: { type: Number },
+    semester: { type: String },
+    year: { type: Number }
   }],
-  year: {
-    type: Number,
-    required: true,
-  },
-  semester: {
-    type: Number,
-    required: true,
-  },
-  profile_photo: {
-    type: String,
-  },
-  registration_status: {
-    type: String,
-    enum: ['Pending', 'Approved', 'Rejected'],
-    default: 'Pending',
-  },
-  father_name: {
-    type: String,
-  },
-  category: {
-    type: String,
-  },
-  puc_group: {
-    type: String,
-  },
-  puc_final_cgpa: {
-    type: Number,
-  },
-  puc_rank: {
-    type: Number,
-  },
-  emergency_contact: {
-    name: String,
-    relationship: String,
-    phone: String,
-  },
-}, { timestamps: true });
+  documents: [{
+    type: { type: String, enum: ['transcript', 'id_card', 'certificate', 'proof_of_enrollment', 'other'] },
+    filename: { type: String },
+    url: { type: String },
+    uploadedAt: { type: Date, default: Date.now }
+  }],
+  status: { type: String, enum: ['pending', 'approved', 'rejected', 'graduated', 'withdrawn'], default: 'pending' },
+  registrationDate: { type: Date, default: Date.now },
+  password: { type: String, required: true },
+  role: { type: String, default: 'student' },
+  lastLogin: { type: Date },
+  isActive: { type: Boolean, default: false },
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now }
+});
 
-module.exports = mongoose.model('Student', StudentSchema);
+// Update the updatedAt field before saving
+studentSchema.pre('save', function() {
+  this.updatedAt = Date.now();
+});
+
+// Remove password from JSON output
+studentSchema.methods.toJSON = function() {
+  const studentObject = this.toObject();
+  delete studentObject.password;
+  return studentObject;
+};
+
+module.exports = mongoose.model('Student', studentSchema);

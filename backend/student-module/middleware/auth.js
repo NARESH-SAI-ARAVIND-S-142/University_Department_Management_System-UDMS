@@ -1,22 +1,8 @@
-const jwt = require('jsonwebtoken');
+const { getStudentModel } = require('../models/SharedStudent');
+const { createSessions } = require('../../sessions');
 
-module.exports = function (req, res, next) {
-  // Get token from header
-  const token = req.header('x-auth-token');
-  console.log('Token:', token);
+const isEligible = (account) =>
+  account.role === 'student' && account.status === 'approved' && account.isActive === true;
+const sessions = createSessions('student', getStudentModel, isEligible);
 
-  // Check if not token
-  if (!token) {
-    return res.status(401).json({ msg: 'No token, authorization denied' });
-  }
-
-  // Verify token
-  try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'your_jwt_secret');
-    console.log('Decoded:', decoded);
-    req.student = decoded.student;
-    next();
-  } catch (err) {
-    res.status(401).json({ msg: 'Token is not valid' });
-  }
-};
+module.exports = { auth: sessions.auth, isEligible, sessions };

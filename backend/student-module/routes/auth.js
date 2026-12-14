@@ -1,201 +1,176 @@
 const express = require('express');
+const bcrypt = require('bcryptjs');
+const { body, validationResult } = require('express-validator');
+const { getStudentModel } = require('../models/SharedStudent');
+const { auth, isEligible, sessions } = require('../middleware/auth');
+const { authenticationLimiter, passwordChangeLimiter, registrationLimiter } = require('../../security');
+
 const router = express.Router();
-const rateLimit = require('express-rate-limit');
 
-const bcrypt = require('bcrypt');
-const jwt = require('jsonwebtoken');
-const Student = require('../models/Student');
-const StudentDocument = require('../models/StudentDocument');
-const sendEmail = require('../utils/sendEmail');
-
-// @route   POST api/student/register
-// @desc    Register a new student
-// @access  Public
-const multer = require('multer');
-
-// Multer config
-const storage = multer.diskStorage({
-  destination: function (req, file, cb) {
-    if (file.fieldname === 'photo') {
-      cb(null, 'uploads/profile_photos/');
-    } else if (['doc_10th', 'doc_12th', 'doc_id'].includes(file.fieldname)) {
-      cb(null, 'uploads/documents/');
-    }
-  },
-  filename: function (req, file, cb) {
-    cb(null, Date.now() + '-' + file.originalname);
-  },
-});
-
-const upload = multer({ storage: storage });
-
-// @route   POST api/student/register
-// @desc    Register a new student
-// @access  Public
-router.post('/register', upload.fields([
-  { name: 'photo', maxCount: 1 }, 
-  { name: 'doc_10th', maxCount: 1 }, 
-  { name: 'doc_12th', maxCount: 1 }, 
-  { name: 'doc_id', maxCount: 1 }
-]), async (req, res) => {
-  const { fullName, email, password, phoneNumber, dateOfBirth, gender, address, city, state, pincode, department, course, year, semester } = req.body;
-
+// ─── POST /api/auth/register ─────────────────────────────────────────────────
+router.post('/register', registrationLimiter, [
+  body('name').trim().isLength({ min: 2 }).withMessage('Name must be at least 2 characters'),
+  body('email').isEmail().normalizeEmail().withMessage('Valid email required'),
+  body('studentId').trim().notEmpty().withMessage('Student ID is required'),
+  body('department').trim().notEmpty().withMessage('Department is required'),
+  body('year').isInt({ min: 1, max: 4 }).withMessage('Year must be 1–4'),
+  body('semester').trim().notEmpty().withMessage('Semester is required'),
+  body('password').isString().bail().isLength({ min: 10 }).custom(value => Buffer.byteLength(value) <= 72).withMessage('Password must be at least 10 characters and at most 72 bytes'),
+], async (req, res) => {
   try {
-    // Check if student already exists
-    let student = await Student.findOne({ email });
-    if (student) {
-      return res.status(400).json({ msg: 'Student already exists' });
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array().map(({ msg, path }) => ({ msg, path })) });
     }
 
-    // Create a new student
-    const registration_id = `REG-${Date.now()}`;
-    student = new Student({
-      registration_id,
-      full_name: fullName,
-      email,
-      password,
-      phone_number: phoneNumber,
-      date_of_birth: dateOfBirth,
-      gender,
-      address,
-      city,
-      state,
-      pincode,
-      department,
-      course,
-      year,
-      semester,
-      profile_photo: req.files && req.files.photo ? req.files.photo[0].path : null,
+    const Student = getStudentModel();
+    const { name, email, studentId, department, year, semester,
+            dateOfBirth, phone, address, emergencyContact, password, selectedCourses } = req.body;
+
+    // Check for duplicate email or studentId
+    const existing = await Student.findOne({ $or: [{ email }, { studentId }] });
+    if (existing) {
+      return res.status(409).json({ error: 'Student with this email or student ID already exists' });
+    }
+
+    const hashedPassword = await bcrypt.hash(password, 10);
+
+    const student = new Student({
+      name, email, studentId, department, year, semester,
+      dateOfBirth, phone, address, emergencyContact,
+      password: hashedPassword,
+      status: 'pending',
+      isActive: false,
+      role: 'student',
+      enrolledCourses: selectedCourses || [],
     });
 
-    // Encrypt password
-    const salt = await bcrypt.genSalt(10);
-    student.password = await bcrypt.hash(password, salt);
+    const saved = await student.save();
 
-    await student.save();
-
-    // Save documents
-    const documentsToSave = [];
-    if (req.files) {
-      if (req.files.doc_10th) {
-        documentsToSave.push({
-          student: student._id,
-          document_type: '10th Marksheet',
-          file_path: req.files.doc_10th[0].path,
-        });
-      }
-      if (req.files.doc_12th) {
-        documentsToSave.push({
-          student: student._id,
-          document_type: '12th Marksheet',
-          file_path: req.files.doc_12th[0].path,
-        });
-      }
-      if (req.files.doc_id) {
-        documentsToSave.push({
-          student: student._id,
-          document_type: 'ID Proof',
-          file_path: req.files.doc_id[0].path,
-        });
-      }
+    res.status(201).json({
+      message: 'Registration successful. Please wait for admin approval.',
+      student: { name: saved.name, email: saved.email, studentId: saved.studentId, status: saved.status },
+    });
+  } catch (error) {
+    console.error('Registration error:', error.message);
+    if (error.code === 11000) {
+      return res.status(409).json({ error: 'Student with this email or student ID already exists' });
     }
-
-    if (documentsToSave.length > 0) {
-      await StudentDocument.insertMany(documentsToSave);
-    }
-
-    // Send confirmation email
-    try {
-      await sendEmail({
-        email: student.email,
-        subject: 'Registration Successful',
-        message: `Hello ${student.full_name}, \n\nThank you for registering at our university. Your application is under review. Your registration ID is ${student.registration_id}.\n\nRegards,\nThe University Administration`,
-      });
-    } catch (emailError) {
-      console.error('Failed to send confirmation email:', emailError);
-      // Do not block the registration process if email fails
-    }
-
-    res.status(201).json({ msg: 'Student registered successfully', registration_id });
-
-  } catch (err) {
-    console.error(err.message);
-    res.status(500).send('Server error');
+    res.status(500).json({ error: 'Registration failed. Please try again.' });
   }
 });
 
-// Login rate limiter
-const loginLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 5, // Limit each IP to 5 login requests per windowMs
-  message: 'Too many login attempts from this IP, please try again after 15 minutes',
-  standardHeaders: true, // Return rate limit info in the `RateLimit-*` headers
-  legacyHeaders: false, // Disable the `X-RateLimit-*` headers
-});
-
-// @route   POST api/student/login
-// @desc    Login a student
-// @access  Public
-router.post('/login', loginLimiter, async (req, res) => {
-  const { loginId, password } = req.body;
-
+// ─── POST /api/auth/login ─────────────────────────────────────────────────────
+router.post('/login', authenticationLimiter, [
+  body('email').isEmail().normalizeEmail().withMessage('Valid email required'),
+  body('password').isString().bail().notEmpty().custom(value => Buffer.byteLength(value) <= 72).withMessage('A valid password is required'),
+], async (req, res) => {
   try {
-    // Check if student exists by email or registration ID
-    let student = await Student.findOne({ $or: [{ email: loginId }, { registration_id: loginId }] });
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array().map(({ msg, path }) => ({ msg, path })) });
+    }
+
+    const { email, password } = req.body;
+    const Student = getStudentModel();
+
+    const student = await Student.findOne({ email });
     if (!student) {
-      return res.status(400).json({ msg: 'Invalid credentials' });
+      return res.status(401).json({ error: 'Invalid credentials' });
     }
 
-    // Check registration status
-    if (student.registration_status === 'Pending') {
-      return res.status(403).json({ msg: 'Your registration is still pending approval.' });
+    const isValid = await bcrypt.compare(password, student.password);
+    if (!isValid) {
+      return res.status(401).json({ error: 'Invalid credentials' });
     }
 
-    if (student.registration_status === 'Rejected') {
-      return res.status(403).json({ msg: 'Your registration has been rejected. Please contact administration.' });
+    // Must be approved to log in
+    if (!isEligible(student)) {
+      return res.status(401).json({ error: 'Account is not active. Please contact administrator.' });
     }
 
-    // Check password
-    const isMatch = await bcrypt.compare(password, student.password);
-    if (!isMatch) {
-      return res.status(400).json({ msg: 'Invalid credentials' });
-    }
+    // Update last login (best-effort)
+    Student.findByIdAndUpdate(student._id, { lastLogin: new Date() }).catch(() => {});
 
-    // Create and return a JWT
-    const payload = {
-      student: {
-        id: student.id,
-      },
-    };
+    await sessions.start(req, res, student);
 
-    jwt.sign(
-      payload,
-      process.env.JWT_SECRET || 'your_jwt_secret',
-      { expiresIn: 3600 },
-      (err, token) => {
-        if (err) throw err;
-        res.json({ token });
-      }
-    );
-
-  } catch (err) {
-    console.error(err.message);
-    res.status(500).send('Server error');
+    const studentResponse = student.toJSON(); // password removed by toJSON()
+    res.json({ student: studentResponse, role: 'student' });
+  } catch (error) {
+    console.error('Login error:', error.message);
+    res.status(500).json({ error: 'Login failed. Please try again.' });
   }
 });
 
-// @route   POST api/student/forgot-password
-// @desc    Forgot password
-// @access  Public
-router.post('/forgot-password', (req, res) => {
-  res.send('Password reset link sent to your email');
+router.post('/logout', sessions.logout);
+
+// ─── GET /api/auth/profile ────────────────────────────────────────────────────
+router.get('/profile', auth, async (req, res) => {
+  try {
+    res.json(req.student.toJSON());
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to fetch profile.' });
+  }
 });
 
-// @route   POST api/student/reset-password
-// @desc    Reset password
-// @access  Public
-router.post('/reset-password', (req, res) => {
-  res.send('Password has been reset');
+// ─── PUT /api/auth/profile ────────────────────────────────────────────────────
+router.put('/profile', auth, [
+  body('name').optional().trim().isLength({ min: 2 }).withMessage('Name must be ≥ 2 characters'),
+  body('phone').optional().isMobilePhone().withMessage('Valid phone required'),
+  body('dateOfBirth').optional().isISO8601().withMessage('Valid date required'),
+], async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array().map(({ msg, path }) => ({ msg, path })) });
+    }
+
+    const fields = ['name', 'phone', 'dateOfBirth', 'address', 'emergencyContact'];
+    const updates = Object.fromEntries(fields
+      .filter((field) => Object.hasOwn(req.body, field))
+      .map((field) => [field, req.body[field]]));
+
+    const Student = getStudentModel();
+    const updated = await Student.findByIdAndUpdate(req.student._id, { $set: updates }, { returnDocument: 'after', runValidators: true });
+    if (!updated) return res.status(404).json({ error: 'Student not found' });
+
+    res.json(updated.toJSON());
+  } catch (error) {
+    console.error('Profile update error:', error.message);
+    res.status(400).json({ error: 'Failed to update profile.' });
+  }
+});
+
+// ─── PUT /api/auth/change-password ───────────────────────────────────────────
+router.put('/change-password', auth, passwordChangeLimiter, [
+  body('currentPassword').isString().bail().notEmpty().custom(value => Buffer.byteLength(value) <= 72).withMessage('Current password required'),
+  body('newPassword').isString().bail().isLength({ min: 10 }).custom(value => Buffer.byteLength(value) <= 72).withMessage('New password must be at least 10 characters and at most 72 bytes'),
+], async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array().map(({ msg, path }) => ({ msg, path })) });
+    }
+
+    const { currentPassword, newPassword } = req.body;
+    const isValid = await bcrypt.compare(currentPassword, req.student.password);
+    if (!isValid) {
+      return res.status(400).json({ error: 'Current password is incorrect' });
+    }
+
+    const hashed = await bcrypt.hash(newPassword, 10);
+    const Student = getStudentModel();
+    const { modifiedCount } = await Student.updateOne(
+      { _id: req.student._id, password: req.student.password },
+      { $set: { password: hashed } }
+    );
+    if (!modifiedCount) return res.status(409).json({ error: 'The password has already changed.' });
+
+    res.json({ message: 'Password changed successfully' });
+  } catch (error) {
+    console.error('Change password error:', error.message);
+    res.status(500).json({ error: 'Failed to change password.' });
+  }
 });
 
 module.exports = router;
